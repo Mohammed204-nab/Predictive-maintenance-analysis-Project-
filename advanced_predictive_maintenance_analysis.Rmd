@@ -1,0 +1,312 @@
+---
+title: "Predictive maintenance analysis"
+author: "Omar Al-sulaimi & Mohammed Al-Nabhani"
+date: "2026-05-04"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Step 1. Load the libraries
+```{r}
+library(readr)
+library(tidyverse)
+library(corrplot)
+library(plotly)
+library(factoextra)
+library(MASS)
+library(car)
+library(caret)
+```
+
+## Step 2. Import the data and explore it
+```{r}
+df <- read.csv("ai4i2020.csv")
+head(df)  # 14 variables
+summary(df) # statistic summary for each column
+colSums(is.na(df))  # No null values
+```
+
+## Step 3. Clean the data (Rename and Factor)
+we need to factor the categorical variables from 0,1 to yes no so R doesn't treat it as a numeric value, also we need to give L,M,H in a specific order and categorical to avoid any miss understanding. 
+```{r}
+df_clean <- df |>
+  dplyr::rename(
+    air_temp_k        = `Air.temperature..K.`,
+    process_temp_k    = `Process.temperature..K.`,
+    rotational_speed  = `Rotational.speed..rpm.`,
+    torque_nm         = `Torque..Nm.`,
+    tool_wear_min     = `Tool.wear..min.`,
+    machine_failure   = `Machine.failure`,
+    failure_TWF       = TWF,
+    failure_HDF       = HDF,
+    failure_PWF       = PWF,
+    failure_OSF       = OSF,
+    failure_RNF       = RNF
+  ) |>
+  dplyr::select(-UDI, -`Product.ID`) |>
+  dplyr::mutate(
+    Type = factor(Type, levels = c("L", "M", "H")),
+    across(starts_with("machine_failure") | starts_with("failure_"),
+           ~ factor(.x, labels = c("No", "Yes")))
+  )
+
+# Now the data is renamed and factor
+```
+
+## Step 4. Infrencial statisitcs data exploration
+Here we explore the correlation between categorical and numerical variables + Test some hypothesis 
+* Testing hypothesis isn't part of Machine Learning, but it is done to gain insights.
+1. Wilcoxon test: test if the average torque differes between failing vs un-failing machines.
+
+```{r}
+## Wilcoxon test: 
+sample_fail <- df_clean |>
+  filter(machine_failure == "Yes") |>
+  slice_sample(n = 200)
+
+sample_no_fail <- df_clean |>
+  filter(machine_failure == "No") |>
+  slice_sample(n = 200)
+
+shapiro.test(sample_fail$torque_nm)
+shapiro.test(sample_no_fail$torque_nm)
+
+# Wilcoxon run on the same samples used for normality testing
+wilcox_torque <- wilcox.test(torque_nm ~ machine_failure, 
+                             data = bind_rows(sample_fail, sample_no_fail), 
+                             conf.int = TRUE, 
+                             conf.level = 0.95)
+print(wilcox_torque)
+```
+
+We will see a scatter plot to study the nature of the relationship between rotational speed and machine failuer.
+```{r}
+plot_ly(data = df_clean, 
+        x = ~rotational_speed, 
+        y = ~torque_nm, 
+        color = ~machine_failure, 
+        colors = c("#2E86AB", "#E94F37"), 
+        type = "scatter", 
+        mode = "markers",
+        marker = list(opacity = 0.6),
+        text = ~paste("Type:", Type, "<br>Tool Wear:", tool_wear_min, "min")) |>
+  layout(title = "Torque vs. Rotational Speed: The Failure Frontier",
+         xaxis = list(title = "Rotational Speed (RPM)"),
+         yaxis = list(title = "Torque (Nm)"),
+         legend = list(title = list(text = "Machine Failure")))
+```
+
+
+2. Spearman test: since the relation linearity assumption was violated we use Spearman instead of Pearson test for correlation, then we plot the correlation matrix as a heatmap.
+```{r}
+numeric_cols <- df_clean |>
+  dplyr::select(air_temp_k, process_temp_k, rotational_speed, torque_nm, tool_wear_min)
+
+cor_matrix <- cor(numeric_cols, method = "spearman")
+
+corrplot(
+  cor_matrix,
+  method = "color",
+  addCoef.col = "black",
+  tl.col = "black",
+  diag = FALSE
+)
+```
+
+3. Chi-Square test for correlation between categorical variables
+```{r}
+# Build the contingency table and run the test
+chi_table <- table(df_clean$Type, df_clean$machine_failure)
+chi_result <- chisq.test(chi_table)
+print(chi_result)
+# p-value interpretation: if p < 0.05 → machine failure rate differs significantly by Type
+```
+
+```{r}
+type_counts <- df_clean |>
+  count(Type, machine_failure) |>
+  group_by(Type) |>
+  mutate(percent = n / sum(n) * 100)
+
+plot_ly(type_counts, 
+        x = ~Type, 
+        y = ~n, 
+        color = ~machine_failure, 
+        type = 'bar',
+        colors = c("#2E86AB", "#E94F37"),
+        text = ~paste("Count:", n, "<br>Percentage:", round(percent, 2), "%"),
+        hoverinfo = "text") |>
+  layout(barmode = 'stack',
+         title = "Machine Failure Distribution by Product Type",
+         xaxis = list(title = "Machine Quality Type (L/M/H)"),
+         yaxis = list(title = "Number of Machines"),
+         legend = list(title = list(text = "Failed?")))
+```
+
+## Step 5. Feature engineering 
+Top results from previous steps:
+  - High posative correlation between air temperature and process temperature.
+  - High negative correlation between rotational speed and torque.
+So instead of deleting one of them, we will mergre rotational speed and torque into one variable called "Power consumption (power_w)" 
+--> power_w = Torque x Rotational speed
+
+And we will create a new variable that measures the thermal strain ΔT, which is the difference between process temp and air temp
+--> temp_diff = process_temperature - air_temperature
+```{r}
+df_clean <- df_clean |>
+  mutate(
+    temp_diff = process_temp_k - air_temp_k,
+    power_w = (2 * pi / 60) * torque_nm * rotational_speed
+  )
+head(df_clean)
+```
+
+## Step 6. PCA analysis
+We will use the numerical variables to run a PCA analysis and reduce dimensionality and reduce the risk of multicollinearity.
+
+Since power_w is a direct function of torque_nm and rotational_speed, including all three together would artificially inflate their shared variance in the PCA and bias the loadings — we would be rediscovering an arithmetic identity rather than discovering structure. To avoid this, we run PCA on the engineered features only: temp_diff, power_w, and tool_wear_min.
+```{r}
+# PCA input uses only the engineered/independent features — raw source variables excluded
+# to avoid redundancy (power_w is derived from torque_nm x rotational_speed)
+
+pca_input <- df_clean |>
+  dplyr::select(temp_diff, power_w, tool_wear_min)
+
+pca_result <- prcomp(pca_input, center = TRUE, scale. = TRUE)
+
+summary(pca_result)
+
+```
+
+The scree plot: 
+```{r}
+fviz_eig(pca_result, addlabels = TRUE, ylim = c(0, 100))
+```
+
+The variables correlation circle 
+```{r}
+fviz_pca_var(pca_result,
+             col.var = "contrib", 
+             gradient.cols = c("#00AFBB", "#E7B800", "#FC4E07"), 
+             repel = TRUE)
+```
+
+Actions required: 
+  - Keep power_w, temp_diff, and tool_wear_min as model predictors
+  - All three engineered features are already free of raw-variable redundancy
+  
+## Step 7. Train / Test Split
+Before building the model we hold out 20% of the data as an unseen test set. This ensures that our evaluation in Step 8 reflects true out-of-sample performance, not in-sample memorization.
+```{r}
+set.seed(42)
+
+# machine_failure is the target — use it for stratified splitting
+train_index <- createDataPartition(df_clean$machine_failure, p = 0.80, list = FALSE)
+
+train_data <- df_clean[train_index, ]
+test_data  <- df_clean[-train_index, ]
+
+cat("Training rows:", nrow(train_data), "\n")
+cat("Test rows:    ", nrow(test_data),  "\n")
+
+# Confirm failure rate is preserved in both splits
+prop.table(table(train_data$machine_failure))
+prop.table(table(test_data$machine_failure))
+
+```
+
+## Step 8. Model building
+In this step we will use Binary Logistic Regression (GLM) to predict machine_failure — whether a machine will fail (Yes) or not (No) — using the three predictors derived from feature engineering and confirmed by PCA: power_w, temp_diff, and tool_wear_min.
+
+This is the correct target for this dataset: machine_failure is the actionable outcome that drives maintenance decisions. Predicting machine quality Type (L/M/H) was inappropriate because Type is a manufacturing label assigned before operation, not an outcome that sensor readings can predict.
+
+We must check:
+
+  1) No Multicollinearity (VIF)
+  
+  2) Independence of Observations: This is TRUE by the nature of the machine sensors in the data collection step (One sensor does not effect the other)
+  
+Here we scale because scaling prevents variables with large ranges (like power_w) from dominating the model's optimization process. This ensures numerical stability when the algorithm calculates standard errors and coefficients.
+```{r}
+# Scale predictors on training data only — apply same parameters to test data
+scale_mean <- sapply(train_data[, c("power_w", "temp_diff", "tool_wear_min")], mean)
+scale_sd   <- sapply(train_data[, c("power_w", "temp_diff", "tool_wear_min")], sd)
+
+train_scaled <- train_data |>
+  mutate(across(c(power_w, temp_diff, tool_wear_min), scale))
+
+
+train_scaled <- train_data |>
+  dplyr::mutate(
+    power_w       = as.numeric(scale(power_w)),
+    temp_diff     = as.numeric(scale(temp_diff)),
+    tool_wear_min = as.numeric(scale(tool_wear_min))
+  )
+
+
+m_logit <- glm(machine_failure ~ power_w + temp_diff + tool_wear_min,
+               data   = train_scaled,
+               family = binomial(link = "logit"))
+
+summary(m_logit)
+
+test_scaled <- test_data |>
+  dplyr::mutate(
+    power_w       = (power_w       - scale_mean["power_w"]) / scale_sd["power_w"],
+    temp_diff     = (temp_diff     - scale_mean["temp_diff"]) / scale_sd["temp_diff"],
+    tool_wear_min = (tool_wear_min - scale_mean["tool_wear_min"]) / scale_sd["tool_wear_min"]
+  )
+
+```
+
+Multicollinearity assumption holds
+```{r}
+# Check multicollinearity — all VIF scores must be < 5
+vif(m_logit)
+```
+
+## Step 9. Model Evaluation
+```{r}
+# 1. Generate predicted probabilities on the held-out TEST set
+pred_probs <- predict(m_logit, newdata = test_scaled, type = "response")
+
+# 2. Convert probabilities to class labels using 0.5 threshold
+preds_final <- factor(ifelse(pred_probs >= 0.5, "Yes", "No"), levels = c("No", "Yes"))
+
+# 3. Confusion matrix against true test labels
+conf_matrix_final <- table(Predicted = preds_final, Actual = test_scaled$machine_failure)
+print(conf_matrix_final)
+
+# 4. Overall Accuracy
+accuracy_final <- sum(diag(conf_matrix_final)) / sum(conf_matrix_final)
+print(paste("Test Set Accuracy:", round(accuracy_final, 4)))
+
+# 5. Sensitivity (recall for the failure class) — critical for maintenance context
+sensitivity <- conf_matrix_final["Yes", "Yes"] / sum(conf_matrix_final[, "Yes"])
+print(paste("Sensitivity (Failure Recall):", round(sensitivity, 4)))
+```
+
+Project Summary: Predictive Modeling of Machine Failure
+This project involved a comprehensive statistical and computational analysis of the ai4i dataset. We utilized advanced multivariate techniques to bridge the gap between raw industrial data and actionable maintenance insights.
+
+1. Data Engineering & Dimensionality Reduction
+Feature Engineering: New metrics, including Thermal Strain (temp_diff) and Power Consumption (power_w), were developed to better capture the physical stressors on the machinery.
+
+PCA Analysis: A Principal Component Analysis (PCA) was conducted on the three engineered features only — temp_diff, power_w, and tool_wear_min. Critically, the raw source variables (torque_nm, rotational_speed, air_temp_k, process_temp_k) were excluded from the PCA input to avoid biasing the loadings: since power_w is a deterministic function of torque and speed, including all of them would cause the PCA to rediscover an arithmetic identity rather than reveal genuine structure.
+
+Variable Selection: All three engineered features were retained as model predictors based on their independent contributions to variance and their physical interpretability as machinery stressors.
+
+2. Correct Target Variable: Machine Failure
+The model predicts machine_failure (Yes/No) — the actionable outcome that drives maintenance scheduling decisions. This is the appropriate target for the ai4i dataset. The machine quality Type (L/M/H) was considered in the exploratory phase (Chi-Square test confirmed failure rates differ significantly by Type, p < 0.05), but Type is a manufacturing label assigned before operation and cannot be meaningfully predicted from sensor readings.
+
+3. Modeling Strategy: Binary Logistic Regression
+A GLM with a logistic link was selected to predict the binary failure outcome. All predictors were scaled using training-set parameters only, and the same scaling was applied to the test set to prevent data leakage. Multicollinearity was confirmed to be absent via VIF scores below 5.
+
+4. Evaluation on a Held-Out Test Set
+The dataset was split 80/20 into training and test sets using stratified partitioning to preserve the failure rate across both splits. Model performance was evaluated exclusively on the held-out test set, ensuring an honest out-of-sample assessment. Beyond overall accuracy, Sensitivity (failure recall) is reported as the primary metric — in a predictive maintenance context, missing a true failure (false negative) is far more costly than a false alarm.
+
+5. Key Findings & Conclusion
+The analysis demonstrated that Power Consumption and Thermal Strain are meaningful predictors of machine failure. Unlike the earlier framing around machine Type, the failure outcome is directly informed by operational sensor behavior, making this a well-posed prediction problem. The combination of correct target selection, redundancy-free PCA, and a proper train/test evaluation pipeline produces results that are both statistically honest and operationally useful.
